@@ -1,7 +1,7 @@
 {
 	"ID": "e70bc211-9ca4-4884-915b-00e455f437d1",
 	"Name": "CurlPlugin",
-	"Version": "1.0.0",
+	"Version": "1.0.1",
 	"Description": "HTTP and HTTPS requests, file downloads and multipart uploads using libcurl 8.23.0.",
 	"SupportedOS": [ "Windows" ],
 	"Dependencies": [],

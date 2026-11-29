@@ -3,10 +3,12 @@
 #include "SubSystems/FocalEngine/SubSystems/PluginSystem/FEPluginConnector.h"
 #include "Public/CurlPluginInterface.h"
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 using namespace FocalEngine;
 
 class CurlPlugin : public FEPluginCore, public CurlPluginInterface
@@ -17,6 +19,10 @@ class CurlPlugin : public FEPluginCore, public CurlPluginInterface
 		Request RequestData;
 		ResponseCallback OnResponse;
 		bool bBlocking = false;
+		// What was asked for, plugin thread pauses transfer a moment later. Guarded by TransfersMutex.
+		bool bPaused = false;
+		// Used only by plugin thread.
+		bool bPauseApplied = false;
 
 		CURL* EasyHandle = nullptr;
 		curl_slist* HeaderList = nullptr;
@@ -45,6 +51,12 @@ class CurlPlugin : public FEPluginCore, public CurlPluginInterface
 	std::unordered_map<uint64_t, std::shared_ptr<Transfer>> ActiveTransfers;
 	std::vector<std::shared_ptr<Transfer>> TransfersToStart;
 	std::vector<uint64_t> RequestIDsToCancel;
+	// Requests that CancelRequest waits for, plugin thread removes them when their resources are released.
+	std::unordered_set<uint64_t> RequestIDsBeingCancelled;
+	std::condition_variable RequestsCancelled;
+	bool bWorkerRunning = false;
+	// Pause (true) and resume (false) of requests, in the order they were asked for.
+	std::vector<std::pair<uint64_t, bool>> PauseCommands;
 	std::vector<std::shared_ptr<Transfer>> FinishedTransfers;
 
 	static size_t WriteResponseData(char* Data, size_t Size, size_t Count, void* UserData);
@@ -58,6 +70,7 @@ class CurlPlugin : public FEPluginCore, public CurlPluginInterface
 	// Returns false if request was cancelled.
 	bool RemoveActiveTransfer(uint64_t RequestID);
 	void ReportProgress(Transfer& CurrentTransfer);
+	bool SetRequestPaused(uint64_t RequestID, bool bPaused);
 	void RunWorker();
 public:
 	bool OnLoad() override;
@@ -73,4 +86,7 @@ public:
 	std::string EncodeURLComponent(const std::string& Text) const override;
 	std::string DecodeURLComponent(const std::string& Text) const override;
 	std::string GetCurlVersion() const override;
+	bool PauseRequest(uint64_t RequestID) override;
+	bool ResumeRequest(uint64_t RequestID) override;
+	bool IsRequestPaused(uint64_t RequestID) const override;
 };

@@ -19,7 +19,7 @@ public:
 	static constexpr const char* PluginID = "e70bc211-9ca4-4884-915b-00e455f437d1";
 
 	// Increase when anything in this file changes.
-	static constexpr int InterfaceVersion = 1;
+	static constexpr int InterfaceVersion = 2;
 
 	enum class HTTPMethod
 	{
@@ -142,6 +142,7 @@ public:
 	virtual Response SendRequestBlocking(const Request& NewRequest) = 0;
 
 	// After it returns OnResponse and OnProgress of that request are not called, so objects they capture can be deleted.
+	// File of Request::DownloadFilePath is closed and unfinished download is deleted when it returns, it waits for plugin thread to do that.
 	virtual void CancelRequest(uint64_t RequestID) = 0;
 	virtual void CancelAllRequests() = 0;
 	// True until OnResponse of request is called or request is cancelled.
@@ -155,6 +156,13 @@ public:
 
 	// For example "8.23.0, Schannel".
 	virtual std::string GetCurlVersion() const = 0;
+
+	// Paused request receives and sends nothing. Its connection stays open, server could close it after a while, request fails then.
+	// Returns false if request is not active, is already paused, or has time limit (Request::TimeoutInSeconds), because time of a pause is counted too.
+	virtual bool PauseRequest(uint64_t RequestID) = 0;
+	// Returns false if request is not paused.
+	virtual bool ResumeRequest(uint64_t RequestID) = 0;
+	virtual bool IsRequestPaused(uint64_t RequestID) const = 0;
 
 	uint64_t Get(const std::string& URL, ResponseCallback OnResponse)
 	{

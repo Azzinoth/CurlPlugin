@@ -54,6 +54,7 @@ bool CurlPlugin::OnLoad()
 	}
 
 	bStopWorker = false;
+	bWorkerRunning = true;
 	WorkerThread = std::thread(&CurlPlugin::RunWorker, this);
 	return true;
 }
@@ -72,6 +73,7 @@ void CurlPlugin::OnUnload()
 
 		TransfersToStart.clear();
 		RequestIDsToCancel.clear();
+		PauseCommands.clear();
 		FinishedTransfers.clear();
 		ActiveTransfers.clear();
 	}
@@ -125,6 +127,10 @@ size_t CurlPlugin::WriteResponseData(char* Data, size_t Size, size_t Count, void
 {
 	Transfer* CurrentTransfer = static_cast<Transfer*>(UserData);
 	const size_t ByteCount = Size * Count;
+
+	// curl forgets a pause that was set before transfer started or before a redirect. Data is given again after resume.
+	if (CurrentTransfer->bPauseApplied)
+		return CURL_WRITEFUNC_PAUSE;
 
 	// Returning less than ByteCount makes curl fail transfer with write error.
 	if (CurrentTransfer->DownloadFileHandle != nullptr)
@@ -389,6 +395,7 @@ void CurlPlugin::RunWorker()
 	std::unordered_map<uint64_t, std::shared_ptr<Transfer>> RunningTransfers;
 	std::vector<std::shared_ptr<Transfer>> NewTransfers;
 	std::vector<uint64_t> CancelledRequestIDs;
+	std::vector<std::pair<uint64_t, bool>> NewPauseCommands;
 
 	while (!bStopWorker)
 	{
@@ -396,6 +403,7 @@ void CurlPlugin::RunWorker()
 			std::lock_guard<std::mutex> Lock(TransfersMutex);
 			NewTransfers.swap(TransfersToStart);
 			CancelledRequestIDs.swap(RequestIDsToCancel);
+			NewPauseCommands.swap(PauseCommands);
 		}
 
 		for (const std::shared_ptr<Transfer>& NewTransfer : NewTransfers)
@@ -424,7 +432,31 @@ void CurlPlugin::RunWorker()
 			ReleaseTransferResources(*TransferIterator->second);
 			RunningTransfers.erase(TransferIterator);
 		}
+
+		// CancelRequest waits for that.
+		if (!CancelledRequestIDs.empty())
+		{
+			{
+				std::lock_guard<std::mutex> Lock(TransfersMutex);
+				for (const uint64_t RequestID : CancelledRequestIDs)
+					RequestIDsBeingCancelled.erase(RequestID);
+			}
+
+			RequestsCancelled.notify_all();
+		}
 		CancelledRequestIDs.clear();
+
+		// Transfer can be paused only on the thread that runs it. Request that already ended or was cancelled is not here.
+		for (const std::pair<uint64_t, bool>& PauseCommand : NewPauseCommands)
+		{
+			auto TransferIterator = RunningTransfers.find(PauseCommand.first);
+			if (TransferIterator == RunningTransfers.end())
+				continue;
+
+			TransferIterator->second->bPauseApplied = PauseCommand.second;
+			curl_easy_pause(TransferIterator->second->EasyHandle, PauseCommand.second ? CURLPAUSE_ALL : CURLPAUSE_CONT);
+		}
+		NewPauseCommands.clear();
 
 		int RunningTransferCount = 0;
 		curl_multi_perform(MultiHandle, &RunningTransferCount);
@@ -459,6 +491,15 @@ void CurlPlugin::RunWorker()
 		curl_multi_remove_handle(MultiHandle, RunningTransfer.second->EasyHandle);
 		ReleaseTransferResources(*RunningTransfer.second);
 	}
+
+	// Nothing is left to wait for.
+	{
+		std::lock_guard<std::mutex> Lock(TransfersMutex);
+		bWorkerRunning = false;
+		RequestIDsBeingCancelled.clear();
+	}
+
+	RequestsCancelled.notify_all();
 }
 
 uint64_t CurlPlugin::SendRequest(const Request& NewRequest, ResponseCallback OnResponse)
@@ -513,31 +554,67 @@ CurlPlugin::Response CurlPlugin::SendRequestBlocking(const Request& NewRequest)
 
 void CurlPlugin::CancelRequest(uint64_t RequestID)
 {
-	{
-		std::lock_guard<std::mutex> Lock(TransfersMutex);
-		if (ActiveTransfers.erase(RequestID) == 0)
-			return;
+	std::unique_lock<std::mutex> Lock(TransfersMutex);
+	if (ActiveTransfers.erase(RequestID) == 0)
+		return;
 
-		RequestIDsToCancel.push_back(RequestID);
-	}
-
+	RequestIDsToCancel.push_back(RequestID);
+	RequestIDsBeingCancelled.insert(RequestID);
 	curl_multi_wakeup(MultiHandle);
+
+	// Plugin thread closes file of the request and deletes unfinished download, caller could need that folder right away.
+	RequestsCancelled.wait(Lock, [this, RequestID]() { return !bWorkerRunning || RequestIDsBeingCancelled.count(RequestID) == 0; });
 }
 
 void CurlPlugin::CancelAllRequests()
 {
+	std::unique_lock<std::mutex> Lock(TransfersMutex);
+	if (ActiveTransfers.empty())
+		return;
+
+	for (const std::pair<const uint64_t, std::shared_ptr<Transfer>>& ActiveTransfer : ActiveTransfers)
+	{
+		RequestIDsToCancel.push_back(ActiveTransfer.first);
+		RequestIDsBeingCancelled.insert(ActiveTransfer.first);
+	}
+
+	ActiveTransfers.clear();
+	curl_multi_wakeup(MultiHandle);
+	RequestsCancelled.wait(Lock, [this]() { return !bWorkerRunning || RequestIDsBeingCancelled.empty(); });
+}
+
+bool CurlPlugin::SetRequestPaused(uint64_t RequestID, bool bPaused)
+{
 	{
 		std::lock_guard<std::mutex> Lock(TransfersMutex);
-		if (ActiveTransfers.empty())
-			return;
+		auto TransferIterator = ActiveTransfers.find(RequestID);
+		// curl counts time of a pause as time of the transfer, so request with time limit would fail while it is paused.
+		if (TransferIterator == ActiveTransfers.end() || TransferIterator->second->bPaused == bPaused || TransferIterator->second->RequestData.TimeoutInSeconds > 0.0)
+			return false;
 
-		for (const std::pair<const uint64_t, std::shared_ptr<Transfer>>& ActiveTransfer : ActiveTransfers)
-			RequestIDsToCancel.push_back(ActiveTransfer.first);
-
-		ActiveTransfers.clear();
+		TransferIterator->second->bPaused = bPaused;
+		PauseCommands.push_back({ RequestID, bPaused });
 	}
 
 	curl_multi_wakeup(MultiHandle);
+	return true;
+}
+
+bool CurlPlugin::PauseRequest(uint64_t RequestID)
+{
+	return SetRequestPaused(RequestID, true);
+}
+
+bool CurlPlugin::ResumeRequest(uint64_t RequestID)
+{
+	return SetRequestPaused(RequestID, false);
+}
+
+bool CurlPlugin::IsRequestPaused(uint64_t RequestID) const
+{
+	std::lock_guard<std::mutex> Lock(TransfersMutex);
+	const auto TransferIterator = ActiveTransfers.find(RequestID);
+	return TransferIterator != ActiveTransfers.end() && TransferIterator->second->bPaused;
 }
 
 bool CurlPlugin::IsRequestActive(uint64_t RequestID) const
